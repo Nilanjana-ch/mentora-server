@@ -37,3 +37,39 @@ export async function sendSupervisionReminder(teacherEmail, teacherName, project
     `,
   });
 }
+// user-er deya text (naam, project title) HTML-e boshanor age safe kora
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+
+export async function sendDigestEmail(to, name, { projects = [], pendingCount = 0 }) {
+  const projectsHtml = projects.length
+    ? projects
+        .map(
+          (p) => `
+      <div style="margin-bottom:16px;padding:12px;border:1px solid #e5e7eb;border-radius:8px;">
+        <p style="margin:0 0 6px;font-weight:600;">${esc(p.postTitle)}</p>
+        <ul style="margin:0;padding-left:18px;">
+          ${p.students.map((s) => `<li>${esc(s.studentName)} (${esc(s.studentEmail)})</li>`).join('')}
+        </ul>
+      </div>`
+        )
+        .join('')
+    : `<p style="color:#666;">No supervised students yet.</p>`;
+
+  await transporter.sendMail({
+    from: `"Mentora" <${process.env.EMAIL_USER}>`,
+    to,
+    subject: 'Mentora — Your Digest',
+    html: `
+      <div style="font-family:sans-serif;max-width:500px;">
+        <h2>Hi ${esc(name)},</h2>
+        <p>You have <b>${pendingCount}</b> pending request${pendingCount === 1 ? '' : 's'} waiting for your response.</p>
+        <h3 style="margin-bottom:8px;">Your supervised students</h3>
+        ${projectsHtml}
+        <p style="color:#666;font-size:13px;">You can change how often you get this email from your Mentora profile. — Mentora</p>
+      </div>
+    `,
+  });
+}

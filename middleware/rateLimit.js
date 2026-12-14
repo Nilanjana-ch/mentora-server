@@ -1,4 +1,4 @@
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 
 const make = (opts, code, message) =>
   rateLimit({
@@ -29,10 +29,10 @@ export const authFailLimiter = make(
 );
 
 // 3) Per account (req.user.id), verifySession-er PORE boshbe
-const byUser = (req) => req.user?.id || req.ip;
+const byUser = (req) => req.user?.id || ipKeyGenerator(req.ip);
 
 export const postCreateLimiter = make(
-  { windowMs: 60 * 60 * 1000, limit: 10, keyGenerator: byUser },
+  { windowMs: 60 * 60 * 1000, limit: 1, keyGenerator: byUser },
   'RATE_LIMITED_POST',
   'You can create at most 10 posts per hour.'
 );

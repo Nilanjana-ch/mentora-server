@@ -2,9 +2,8 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { MongoClient, ServerApiVersion, ObjectId } from 'mongodb';
-import cron from 'node-cron';
+import { startDigestScheduler } from './utils/digestScheduler.js';
 import { createAuth } from './middleware/auth.js';
-import { sendSupervisionReminder } from './utils/mailer.js';
 import {
   ipLimiter, authFailLimiter,
   postCreateLimiter, requestCreateLimiter, writeLimiter,
@@ -12,7 +11,7 @@ import {
 import {
   sanitize, validate,
   createPostSchema, updatePostSchema, profileSchema,
-  createRequestSchema, requestStatusSchema,
+  createRequestSchema, requestStatusSchema, digestSchema,
 } from './middleware/validate.js';
 
 dotenv.config();
@@ -59,6 +58,8 @@ const PROFILE_FIELDS = [
   'name', 'studentId', 'batch', 'department', 'cgpa', 'resumeLink',
   'skills', 'company', 'designation', 'interestedFields',
 ];
+const DIGEST_FIELDS = ['digestFrequency', 'digestTime', 'digestDay', 'digestTimezone'];
+
 const ROLES = ['student', 'teacher', 'alumni'];
 
 async function run() {
@@ -84,6 +85,33 @@ async function run() {
       res.send('Mentora Server Running!');
     });
 
+        // digest settings: read (teacher/alumni only)
+    app.get('/api/me/digest', verifySession, requireRole('teacher', 'alumni'), async (req, res) => {
+      const user = await usersCollection.findOne({ _id: new ObjectId(req.user.id) });
+      res.json({
+        digestFrequency: user?.digestFrequency || 'off',
+        digestTime: user?.digestTime || '09:00',
+        digestDay: user?.digestDay ?? 0,
+        digestTimezone: user?.digestTimezone || 'Asia/Dhaka',
+      });
+    });
+
+    // digest settings: update (teacher/alumni only)
+    app.patch('/api/me/digest', verifySession, requireRole('teacher', 'alumni'), writeLimiter, validate(digestSchema), async (req, res) => {
+      const updates = pick(req.body, DIGEST_FIELDS);
+      const current = await usersCollection.findOne({ _id: new ObjectId(req.user.id) });
+
+      // schedule asholei bodlalo kina
+      const changed = DIGEST_FIELDS.some(
+        (k) => k in updates && String(updates[k]) !== String(current?.[k])
+      );
+
+      await usersCollection.updateOne(
+        { _id: new ObjectId(req.user.id) },
+        { $set: { ...updates, ...(changed ? { lastDigestDate: null } : {}), updatedAt: new Date() } }
+      );
+      res.json({ ok: true, ...updates });
+    });
     // who am I (also used by tests)
     app.get('/api/me', verifySession, (req, res) => res.json(req.user));
 
@@ -168,7 +196,7 @@ async function run() {
     });
 
     // update — owner only
-    app.patch('/api/posts/:id', verifySession, requireRole('teacher', 'alumni'),writeLimiter, validate(updatePostSchema), async (req, res) => {
+    app.patch('/api/posts/:id', verifySession, requireRole('teacher', 'alumni'), writeLimiter, validate(updatePostSchema), async (req, res) => {
       const _id = oid(req.params.id);
       if (!_id) return fail(res, 400, 'BAD_REQUEST', 'Invalid post id.');
       const post = await postsCollection.findOne({ _id });
@@ -184,7 +212,7 @@ async function run() {
     });
 
     // delete — owner only
-    app.delete('/api/posts/:id', verifySession, requireRole('teacher', 'alumni'),writeLimiter, async (req, res) => {
+    app.delete('/api/posts/:id', verifySession, requireRole('teacher', 'alumni'), writeLimiter, async (req, res) => {
       const _id = oid(req.params.id);
       if (!_id) return fail(res, 400, 'BAD_REQUEST', 'Invalid post id.');
       const post = await postsCollection.findOne({ _id });
@@ -199,7 +227,7 @@ async function run() {
     // ===== REQUEST রুট (interest + mentorship) =====
 
     // students only. Recipient is decided by the server, never by the client.
-    app.post('/api/requests', verifySession, requireRole('student'),requestCreateLimiter, validate(createRequestSchema), async (req, res) => {
+    app.post('/api/requests', verifySession, requireRole('student'), requestCreateLimiter, validate(createRequestSchema), async (req, res) => {
       const { postId, recipientEmail, message } = req.body || {};
       let target;
 
@@ -272,7 +300,7 @@ async function run() {
     });
 
     // accept / reject — recipient only
-    app.patch('/api/requests/:id', verifySession, requireRole('teacher', 'alumni'),writeLimiter, validate(requestStatusSchema), async (req, res) => {
+    app.patch('/api/requests/:id', verifySession, requireRole('teacher', 'alumni'), writeLimiter, validate(requestStatusSchema), async (req, res) => {
       const _id = oid(req.params.id);
       if (!_id) return fail(res, 400, 'BAD_REQUEST', 'Invalid request id.');
       const status = req.body && req.body.status;
@@ -304,44 +332,8 @@ async function run() {
       res.json(result);
     });
 
-    // ===== Supervision Reminder (Task 3 e per-user scheduling hobe) =====
-    cron.schedule('0 0 1 * *', async () => {
-      console.log('Running supervision reminder job...');
-
-      const accepted = await requestsCollection.find({ status: 'accepted' }).toArray();
-
-      const byTeacher = {};
-      accepted.forEach((req) => {
-        if (!req.recipientEmail || !req.postTitle) return;
-        if (!byTeacher[req.recipientEmail]) {
-          byTeacher[req.recipientEmail] = { recipientName: req.recipientName, projects: {} };
-        }
-        const key = req.postId || req.postTitle;
-        if (!byTeacher[req.recipientEmail].projects[key]) {
-          byTeacher[req.recipientEmail].projects[key] = { postTitle: req.postTitle, students: [] };
-        }
-        byTeacher[req.recipientEmail].projects[key].students.push(req);
-      });
-
-      for (const [teacherEmail, data] of Object.entries(byTeacher)) {
-        const userExists = await usersCollection.findOne({ email: teacherEmail });
-        if (!userExists) {
-          console.log(`Skipping ${teacherEmail} — account no longer exists`);
-          continue;
-        }
-
-        try {
-          await sendSupervisionReminder(
-            teacherEmail,
-            data.recipientName,
-            Object.values(data.projects)
-          );
-          console.log(`Reminder sent to ${teacherEmail}`);
-        } catch (err) {
-          console.error(`Failed to send to ${teacherEmail}:`, err.message);
-        }
-      }
-    });
+    // ===== Per-user email digest (Task 3) =====
+    startDigestScheduler({ usersCollection, requestsCollection });
 
     // ===== uniform 404 + error responses (must stay LAST) =====
     app.use((req, res) => fail(res, 404, 'NOT_FOUND', 'Route not found.'));

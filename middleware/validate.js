@@ -90,3 +90,34 @@ export const createRequestSchema = z.object({
 export const requestStatusSchema = z.object({
   status: z.enum(['accepted', 'rejected']),
 });
+
+const isTimezone = (tz) => {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const digestSchema = z
+  .object({
+    digestFrequency: z.enum(['off', 'daily', 'weekly', 'monthly']),
+    digestTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Time must be HH:mm (24-hour)'),
+    digestDay: z.coerce.number().int().min(0).max(6),
+    digestTimezone: z.string().max(60).refine(isTimezone, 'Invalid timezone'),
+  })
+  .partial()
+  .refine((o) => Object.keys(o).length > 0, { message: 'Nothing to update.' });
+
+  export const connectionSchema = z.object({
+  toEmail: z.string().email().max(200),
+  });
+  export const connectionStatusSchema = z.object({
+    status: z.enum(['accepted', 'rejected']),
+  });
+
+  export const messageSchema = z.object({
+  to: z.string().email().max(200),
+  text: z.string().trim().min(1, 'Message cannot be empty.').max(2000, 'Message is too long (max 2000 characters).'),
+});
