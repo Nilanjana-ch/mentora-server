@@ -2,8 +2,12 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { MongoClient, ServerApiVersion, ObjectId } from 'mongodb';
+import http from 'http';
 import { startDigestScheduler } from './utils/digestScheduler.js';
 import { createAuth } from './middleware/auth.js';
+import { createChatAccess } from './utils/chatAccess.js';
+import { initSocket, isOnline } from './utils/socket.js';
+import { sendMessageEmail } from './utils/mailer.js';
 import {
   ipLimiter, authFailLimiter,
   postCreateLimiter, requestCreateLimiter, writeLimiter,
@@ -12,11 +16,13 @@ import {
   sanitize, validate,
   createPostSchema, updatePostSchema, profileSchema,
   createRequestSchema, requestStatusSchema, digestSchema,
+  connectionSchema, connectionStatusSchema, messageSchema,
 } from './middleware/validate.js';
 
 dotenv.config();
 
 const app = express();
+const server = http.createServer(app);
 const port = process.env.PORT || 5000;
 
 app.use(cors({
@@ -65,15 +71,20 @@ const ROLES = ['student', 'teacher', 'alumni'];
 async function run() {
   try {
     await client.connect();
-    console.log("MongoDB connected!");
-
-    const db = client.db('mentora');
-
+console.log('MongoDB connected!', process.env.DB_NAME || 'mentora');
+    const db = client.db(process.env.DB_NAME || 'mentora');
     // better-auth-er collection নাম "user" (singular)
     const usersCollection = db.collection('user');
     const postsCollection = db.collection('posts');
     const requestsCollection = db.collection('requests');
     const sessionsCollection = db.collection('session');
+    const connectionsCollection = db.collection('connections');
+    const messagesCollection = db.collection('messages');
+
+    const chatAccess = createChatAccess({
+      usersCollection, requestsCollection, connectionsCollection, messagesCollection,
+    });
+    const io = initSocket(server, { sessionsCollection, usersCollection });
 
     const { verifySession, requireRole, fail } = createAuth({
       sessionsCollection,
@@ -85,7 +96,7 @@ async function run() {
       res.send('Mentora Server Running!');
     });
 
-        // digest settings: read (teacher/alumni only)
+    // digest settings: read (teacher/alumni only)
     app.get('/api/me/digest', verifySession, requireRole('teacher', 'alumni'), async (req, res) => {
       const user = await usersCollection.findOne({ _id: new ObjectId(req.user.id) });
       res.json({
@@ -112,6 +123,7 @@ async function run() {
       );
       res.json({ ok: true, ...updates });
     });
+
     // who am I (also used by tests)
     app.get('/api/me', verifySession, (req, res) => res.json(req.user));
 
@@ -332,9 +344,205 @@ async function run() {
       res.json(result);
     });
 
-    // ===== Per-user email digest (Task 3) =====
-    startDigestScheduler({ usersCollection, requestsCollection });
+    // ===== Teacher/Alumni connections (Task 4) =====
 
+    // send connection request
+    app.post('/api/connections', verifySession, requireRole('teacher', 'alumni'), requestCreateLimiter, validate(connectionSchema), async (req, res) => {
+      const toEmail = req.body.toEmail.toLowerCase();
+      const target = await usersCollection.findOne({ email: toEmail, role: /^(teacher|alumni)$/i });
+      if (!target) return fail(res, 404, 'NOT_FOUND', 'Teacher or alumni not found.');
+      if (sameEmail(target.email, req.user.email)) {
+        return fail(res, 400, 'BAD_REQUEST', 'You cannot connect with yourself.');
+      }
+      const existing = await connectionsCollection.findOne({
+        status: { $in: ['pending', 'accepted'] },
+        $or: [
+          { fromEmail: req.user.email, toEmail: target.email },
+          { fromEmail: target.email, toEmail: req.user.email },
+        ],
+      });
+      if (existing) return fail(res, 409, 'DUPLICATE', 'A connection already exists or is pending.');
+
+      const result = await connectionsCollection.insertOne({
+        fromEmail: req.user.email, fromName: req.user.name,
+        toEmail: target.email, toName: target.name,
+        status: 'pending', createdAt: new Date(),
+      });
+      res.status(201).json(result);
+    });
+
+    // my connections (sent + received)
+    app.get('/api/connections', verifySession, requireRole('teacher', 'alumni'), async (req, res) => {
+      const result = await connectionsCollection
+        .find({ $or: [{ fromEmail: req.user.email }, { toEmail: req.user.email }] })
+        .sort({ createdAt: -1 })
+        .toArray();
+      res.json(result);
+    });
+
+    // accept / reject — receiver only
+    app.patch('/api/connections/:id', verifySession, requireRole('teacher', 'alumni'), writeLimiter, validate(connectionStatusSchema), async (req, res) => {
+      const _id = oid(req.params.id);
+      if (!_id) return fail(res, 400, 'BAD_REQUEST', 'Invalid connection id.');
+      const conn = await connectionsCollection.findOne({ _id });
+      if (!conn) return fail(res, 404, 'NOT_FOUND', 'Connection not found.');
+      if (!sameEmail(conn.toEmail, req.user.email)) {
+        return fail(res, 403, 'FORBIDDEN', 'This request was not sent to you.');
+      }
+      const result = await connectionsCollection.updateOne({ _id }, { $set: { status: req.body.status } });
+      res.json(result);
+    });
+
+    // can I chat with this person? (server decides)
+    app.get('/api/chat/can/:email', verifySession, async (req, res) => {
+      const relation = await chatAccess.getRelation(req.user.email, req.params.email);
+      res.json({ allowed: !!relation, relation });
+    });
+
+    // people I can chat with + last message + unread count
+    app.get('/api/chat/contacts', verifySession, async (req, res) => {
+      const me = req.user.email;
+      const meL = me.toLowerCase();
+      const emails = new Set();
+
+      if (req.user.role === 'student') {
+        const reqs = await requestsCollection.find({ studentEmail: me, status: 'accepted' }).toArray();
+        reqs.forEach((r) => emails.add(String(r.recipientEmail).toLowerCase()));
+      } else {
+        const reqs = await requestsCollection.find({ recipientEmail: me, status: 'accepted' }).toArray();
+        reqs.forEach((r) => emails.add(String(r.studentEmail).toLowerCase()));
+
+        const conns = await connectionsCollection
+          .find({ status: 'accepted', $or: [{ fromEmail: me }, { toEmail: me }] })
+          .toArray();
+        conns.forEach((c) =>
+          emails.add(String(sameEmail(c.fromEmail, me) ? c.toEmail : c.fromEmail).toLowerCase())
+        );
+      }
+
+      if (emails.size === 0) return res.json([]);
+
+      const users = await usersCollection
+        .find(
+          { email: { $in: [...emails] } },
+          { projection: { name: 1, email: 1, role: 1, image: 1, company: 1, designation: 1 } }
+        )
+        .toArray();
+
+      const contacts = await Promise.all(
+        users.map(async (u) => {
+          const e = u.email.toLowerCase();
+          const lastMessage = await messagesCollection.findOne(
+            { $or: [{ from: meL, to: e }, { from: e, to: meL }] },
+            { sort: { createdAt: -1 } }
+          );
+          const unread = await messagesCollection.countDocuments({ from: e, to: meL, readAt: null });
+          // student hole supervisor prothome message na dile pathate parbe na
+          const canSend =
+            req.user.role !== 'student' ||
+            !!(await messagesCollection.findOne({ from: e, to: meL }));
+          return {
+            name: u.name, email: u.email, role: u.role, image: u.image || null,
+            company: u.company || '', designation: u.designation || '',
+            lastMessage: lastMessage
+              ? { text: lastMessage.text, from: lastMessage.from, createdAt: lastMessage.createdAt }
+              : null,
+            unread,
+            canSend,
+          };
+        })
+      );
+
+      // notun message-wala upore
+      contacts.sort((a, b) => {
+        const ta = a.lastMessage ? new Date(a.lastMessage.createdAt).getTime() : 0;
+        const tb = b.lastMessage ? new Date(b.lastMessage.createdAt).getTime() : 0;
+        return tb - ta || String(a.name).localeCompare(String(b.name));
+      });
+      res.json(contacts);
+    });
+
+    // ===== Messages (Task 4) =====
+
+    // send a message
+    app.post('/api/messages', verifySession, writeLimiter, validate(messageSchema), async (req, res) => {
+      const other = await usersCollection.findOne({ email: req.body.to.toLowerCase() });
+      if (!other) return fail(res, 404, 'NOT_FOUND', 'User not found.');
+
+      const check = await chatAccess.checkSend(req.user.email, other.email);
+      if (!check.ok) return fail(res, 403, 'FORBIDDEN', check.message);
+
+      const msg = {
+        from: req.user.email.toLowerCase(),
+        to: other.email.toLowerCase(),
+        text: req.body.text,
+        createdAt: new Date(),
+        readAt: null,
+      };
+      const result = await messagesCollection.insertOne(msg);
+      const saved = { ...msg, _id: result.insertedId };
+
+      // live pathao: receiver-ke ar sender-er onno tab-ke
+      io.to(`user:${other._id}`).to(`user:${req.user.id}`).emit('message', saved);
+
+      // receiver offline hole email fallback (30 min-e ekta-i)
+      if (!isOnline(other._id)) {
+        const since = new Date(Date.now() - 30 * 60 * 1000);
+        const recent = await messagesCollection.findOne({
+          from: msg.from, to: msg.to, readAt: null, emailedAt: { $gte: since },
+        });
+        if (!recent) {
+          await messagesCollection.updateOne({ _id: result.insertedId }, { $set: { emailedAt: new Date() } });
+          sendMessageEmail(other.email, other.name, req.user.name, req.body.text)
+            .then(() => console.log('Message email sent to', other.email))
+            .catch((err) => console.error('Message email failed:', err.message));
+        }
+      }
+
+      res.status(201).json(saved);
+    });
+
+    // conversation history with one person
+    app.get('/api/messages/:email', verifySession, async (req, res) => {
+      const relation = await chatAccess.getRelation(req.user.email, req.params.email);
+      if (!relation) return fail(res, 403, 'FORBIDDEN', 'You are not allowed to view this conversation.');
+
+      const me = req.user.email.toLowerCase();
+      const other = req.params.email.toLowerCase();
+      const messages = await messagesCollection
+        .find({ $or: [{ from: me, to: other }, { from: other, to: me }] })
+        .sort({ createdAt: 1 })
+        .limit(200)
+        .toArray();
+
+      // student hole supervisor age message na pathale reply korte parbe na
+      const canSend = relation !== 'supervised' || messages.some((m) => m.from === other);
+      res.json({ relation, canSend, messages });
+    });
+
+    // mark messages from this person as read (shudhu amar kache asha message)
+    app.patch('/api/messages/:email/read', verifySession, async (req, res) => {
+      const other = await usersCollection.findOne({ email: req.params.email.toLowerCase() });
+      if (!other) return fail(res, 404, 'NOT_FOUND', 'User not found.');
+
+      const me = req.user.email.toLowerCase();
+      const readAt = new Date();
+      const result = await messagesCollection.updateMany(
+        { from: other.email.toLowerCase(), to: me, readAt: null },
+        { $set: { readAt } }
+      );
+
+      // sender-ke janiye dao (read receipt)
+      if (result.modifiedCount > 0) {
+        io.to(`user:${other._id}`).emit('messages_read', { by: me, readAt });
+      }
+      res.json({ ok: true, count: result.modifiedCount });
+    });
+
+    // ===== Per-user email digest (Task 3) =====
+    if (process.env.NODE_ENV !== 'test') {
+      startDigestScheduler({ usersCollection, requestsCollection });
+    }
     // ===== uniform 404 + error responses (must stay LAST) =====
     app.use((req, res) => fail(res, 404, 'NOT_FOUND', 'Route not found.'));
     app.use((err, req, res, next) => {
@@ -347,8 +555,9 @@ async function run() {
   }
 }
 
-run().catch(console.dir);
+export const ready = run().catch(console.dir);
+export { app, server, client };
 
-app.listen(port, () => {
-  console.log(`Mentora server running on port ${port}`);
-});
+if (process.env.NODE_ENV !== 'test' || process.env.E2E_SERVER === '1') {
+  server.listen(port, () => { console.log(`Mentora server running on port ${port}`); });
+}

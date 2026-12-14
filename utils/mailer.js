@@ -73,3 +73,23 @@ export async function sendDigestEmail(to, name, { projects = [], pendingCount = 
     `,
   });
 }
+
+export async function sendMessageEmail(to, toName, fromName, text) {
+  if (process.env.NODE_ENV === 'test') return; // test-e real mail jabe na
+  const preview = String(text).slice(0, 200);
+  const url = process.env.FRONTEND_URL || 'http://localhost:3000';
+  await transporter.sendMail({
+    from: `"Mentora" <${process.env.EMAIL_USER}>`,
+    to,
+    subject: `Mentora — New message from ${fromName}`,
+    html: `
+      <div style="font-family:Arial,sans-serif;max-width:520px">
+        <h2 style="color:#6d28d9">New message on Mentora</h2>
+        <p>Hi ${esc(toName)}, <b>${esc(fromName)}</b> sent you a message:</p>
+        <blockquote style="border-left:4px solid #6d28d9;margin:12px 0;padding:8px 14px;background:#f5f3ff">
+          ${esc(preview)}
+        </blockquote>
+        <p><a href="${url}">Open Mentora</a> to reply.</p>
+      </div>`,
+  });
+}
