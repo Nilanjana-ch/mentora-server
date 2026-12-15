@@ -1,32 +1,43 @@
-const fail = (res, status, code, message) =>
-  res.status(status).json({ error: { code, message } });
+import { ObjectId } from 'mongodb';
 
 export function createAuth({ sessionsCollection, usersCollection }) {
+  // uniform error format: { error: { code, message } }
+  const fail = (res, status, code, message) =>
+    res.status(status).json({ error: { code, message } });
+
+  // Who are you?  -> 401 if not logged in / session bad
   const verifySession = async (req, res, next) => {
     try {
-      const [scheme, raw] = (req.headers.authorization || '').split(' ');
-      if (scheme !== 'Bearer' || !raw) {
+      const header = req.headers.authorization || '';
+      if (!header.startsWith('Bearer ')) {
         return fail(res, 401, 'UNAUTHENTICATED', 'Login required.');
       }
 
-      // frontend sends "<token>.<signature>", DB-te shudhu prothom ongsho thake
+      const raw = header.slice(7).trim();
+      // better-auth token = "<sessionToken>.<signature>", DB-te shudhu prothom ongsho thake
       const token = raw.split('.')[0];
-
-      const session = await sessionsCollection.findOne({ token });
-      if (!session || session.expiresAt < new Date()) {
-        return fail(res, 401, 'SESSION_INVALID', 'Session expired or invalid. Please log in again.');
+      if (!token) {
+        return fail(res, 401, 'UNAUTHENTICATED', 'Login required.');
       }
 
-      const user = await usersCollection.findOne({ _id: session.userId });
+      const session = await sessionsCollection.findOne({ token });
+      if (!session || !session.expiresAt || new Date(session.expiresAt) < new Date()) {
+        return fail(res, 401, 'SESSION_INVALID', 'Session expired or invalid. Please login again.');
+      }
+
+      // userId kothao ObjectId, kothao string hote pare, duto-i try kori
+      const uid = String(session.userId);
+      const ids = ObjectId.isValid(uid) ? [new ObjectId(uid), uid] : [uid];
+      const user = await usersCollection.findOne({ _id: { $in: ids } });
       if (!user) {
-        return fail(res, 401, 'SESSION_INVALID', 'Account not found.');
+        return fail(res, 401, 'SESSION_INVALID', 'User not found. Please login again.');
       }
 
       req.user = {
         id: user._id.toString(),
         email: user.email,
         name: user.name,
-        role: String(user.role || '').toLowerCase(), // "Student" -> "student"
+        role: String(user.role || 'student').toLowerCase(),
       };
       next();
     } catch (err) {
@@ -35,9 +46,9 @@ export function createAuth({ sessionsCollection, usersCollection }) {
     }
   };
 
+  // Are you allowed?  -> 403 if wrong role
   const requireRole = (...roles) => (req, res, next) => {
-    if (!req.user) return fail(res, 401, 'UNAUTHENTICATED', 'Login required.');
-    if (!roles.includes(req.user.role)) {
+    if (!req.user || !roles.includes(req.user.role)) {
       return fail(res, 403, 'FORBIDDEN', 'You do not have permission to do this.');
     }
     next();
