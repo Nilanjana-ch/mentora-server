@@ -1,10 +1,12 @@
 {
   "name": "mentora-server",
   "version": "1.0.0",
-  "type": "module",
   "main": "index.js",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "nodemon index.js",
+    "test": "cross-env NODE_ENV=test DB_NAME=mentora_test node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand",
+    "e2e:server": "cross-env NODE_ENV=test E2E_SERVER=1 DB_NAME=mentora_test node index.js"
   },
   "keywords": [],
   "author": "",
@@ -25,6 +27,15 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "nodemon": "^3.1.14"
+    "cross-env": "^10.1.0",
+    "jest": "^30.5.2",
+    "nodemon": "^3.1.14",
+    "socket.io-client": "^4.8.4",
+    "supertest": "^7.3.2"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "transform": {},
+    "testTimeout": 20000
   }
 }
