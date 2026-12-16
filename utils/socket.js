@@ -7,7 +7,7 @@ export const isOnline = (userId) => (online.get(String(userId)) || 0) > 0;
 
 export function initSocket(httpServer, { sessionsCollection, usersCollection }) {
   const io = new Server(httpServer, {
-    cors: { origin: ['http://localhost:3000'] },
+    cors: { origin: ['http://localhost:3000', 'https://mentora-web-app-seven.vercel.app'] },
   });
 
   // Login check: Task 1-er moto, token diye session khuje
