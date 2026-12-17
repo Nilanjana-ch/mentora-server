@@ -44,8 +44,15 @@ export function startDigestScheduler({ usersCollection, requestsCollection }) {
         })
         .toArray();
 
+      console.log('[digest] tick, users with digest on:', users.length);
       const now = new Date();
       for (const u of users) {
+        console.log(
+          '[digest] check:', u.email,
+          '| time:', u.digestTime,
+          '| last:', u.lastDigestDate,
+          '| now:', JSON.stringify(localNow(u.digestTimezone || 'Asia/Dhaka', now))
+        );
         if (!isDue(u, now)) continue;
 
         const { date } = localNow(u.digestTimezone || 'Asia/Dhaka', now);
@@ -55,6 +62,8 @@ export function startDigestScheduler({ usersCollection, requestsCollection }) {
           { _id: u._id, lastDigestDate: { $ne: date } },
           { $set: { lastDigestDate: date } }
         );
+
+        console.log('[digest] due:', u.email, '| date:', date, '| claimed:', claim.modifiedCount);
         if (!claim.modifiedCount) continue;
 
         try {

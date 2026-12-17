@@ -540,8 +540,10 @@ console.log('MongoDB connected!', process.env.DB_NAME || 'mentora');
     });
 
     // ===== Per-user email digest (Task 3) =====
-    if (process.env.NODE_ENV !== 'test' && process.env.DISABLE_SCHEDULER !== '1') {
+
+    if (process.env.NODE_ENV !== 'test' && process.env.RUN_SCHEDULER === '1') {
       startDigestScheduler({ usersCollection, requestsCollection });
+
     }
     // ===== uniform 404 + error responses (must stay LAST) =====
     app.use((req, res) => fail(res, 404, 'NOT_FOUND', 'Route not found.'));
